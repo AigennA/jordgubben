@@ -142,3 +142,23 @@ Den dolda frasen var egentligen aldrig något riktigt hinder. README.md rad 54�
 ## Motivering
 
 Applikationen väljer rätt kryptografi men hanterar nyckeln fel: lösenordet sparas base64-kodat i samma mapp som chiffertexten (Program.cs rad 99), och frasen som låser upp dekrypteringen ligger i appsettings.json rad 11 och dessutom kvar i Git-historiken (commit `88ec8b9`). Det betyder att den som får tag på det krypterade meddelandet också får nyckeln, så AES-256-GCM skyddar ingenting i praktiken. Felet hör hemma i A04 Cryptographic Failures i OWASP Top 10:2025 eftersom den kategorin handlar om felaktig användning av kryptering, inte om svaga algoritmer, och hårdkodade hemligheter i kod och konfiguration är just ett sådant fel. Base64 är dessutom bara en kodning utan nyckel, så att gömma en hemlighet i den ger inget skydd alls mot någon som läser koden eller öppnar assemblyn i ILSpy. Det som hade stoppat mig är att ta bort rad 99 i Program.cs helt så att lösenordet aldrig skrivs till disk, låta `DecryptFlow` fråga efter det med den befintliga `ReadPassword` på rad 160, ta bort `SecretPhraseB64` i appsettings.json rad 11, och i stället lägga hemligheter i user-secrets under utveckling och i ett nyckelvalv som Azure Key Vault i produktion, inlästa via `IConfiguration`.
+
+## Uppföljning: hur ska mottagaren dekryptera?
+
+Efter inlämningen fick jag följdfrågan hur mottagaren ska kunna dekryptera om nyckeln inte får följa med meddelandet. Det problemet heter nyckeldistribution.
+
+Kort svar: nyckeln får följa med, men bara om den är inpackad så att bara mottagaren kan öppna den. Felet i dagens lösning är inte att nyckeln reser tillsammans med meddelandet, utan att den reser i klartext.
+
+Så här skulle jag bygga om det, med hybridkryptering:
+
+1. Mottagaren skapar ett nyckelpar, till exempel RSA, och delar ut sin publika nyckel.
+2. Avsändaren slumpar en AES-nyckel per meddelande med `RandomNumberGenerator.GetBytes(32)` i stället för att härleda den ur ett lösenord.
+3. Meddelandet krypteras med AES-256-GCM precis som nu.
+4. AES-nyckeln krypteras med mottagarens publika nyckel, RSA-OAEP.
+5. Den inpackade nyckeln läggs som ett nytt fält i filhuvudet i `secret.bin`.
+
+Hela filen kan då skickas öppet. Bara den som har den privata nyckeln kan packa upp AES-nyckeln, och den privata nyckeln lämnar aldrig mottagarens dator. Det är så både TLS och PGP fungerar. Anledningen till att man blandar två sorters kryptering är att RSA är långsamt och har en storleksgräns, medan AES är snabbt men kräver att båda parter redan har samma nyckel.
+
+En detalj som stöder analysen: `secret.bin` har i dag ingen plats för en sådan nyckel. Filhuvudet som skrivs på rad 84–95 i Program.cs innehåller magic, version, längder och iterationsantal, men inget fält för en inpackad nyckel. Formatet är alltså byggt för rent symmetrisk kryptering.
+
+Man kan också behålla lösenordslösningen. Då måste lösenordet skickas i en separat kanal och inte i samma zip. Salt och iterationsantal ligger redan i filen och är inte hemliga, så mottagaren kan räkna fram nyckeln själv med PBKDF2 så snart hen har lösenordet.
